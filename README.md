@@ -17,7 +17,7 @@ Watch it breathe, tilt in 3D space, and sparkle with supernovas. ୨୧
 ˚₊‧・Live Preview
 ♡・The galaxy deserves to be seen in motion.
 
-[Click here to explore the galaxy](https://cznm.github.io/code-galaxy/)
+[Click here to explore the galaxy]((https://cznm.github.io/code-cosmos/))
 
 ୨୧・Features
 - ♡ A galaxy constructed from coloured code characters
