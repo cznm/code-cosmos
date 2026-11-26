@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark" />
+<title>deep.space // hubble_grading</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000000; }
+  canvas { display: block; width: 100vw; height: 100vh; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(() => {
+'use strict';
+
+/* =====================================================================
+   TUNE HERE
+   ===================================================================== */
+const CFG = {
+  tilt: 0.45,           // Galaxy tilt
+  rotSpeed: 0.18,       // Differential rotation speed
+  breathSpeed: 0.4,     // Breathing bloom speed
+  breathAmount: 0.02,   // Breathing scale
+  parallax: 35,         // Mouse 3D depth
+  maxDust: 0.85,        // Opacity of the dust lanes (0-1)
+};
+
+// Hyper-dense character ramp. 
+// Darker characters for dust, bright for stars.
+const RAMP = ' .`\'^",:;Il!i~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$';
+
+/* ===================================================================== */
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d', { alpha: false });
+const glowCanvas = document.createElement('canvas');
+const gctx = glowCanvas.getContext('2d');
+
+let DPR = 1, W = 0, H = 0, CX = 0, CY = 0;
+let R = 0, charW = 0, charH = 0, fontSize = 0;
+let seed = (Math.random() * 1e9) | 0;
+let bgStars = [];
+let supernovas = [];
+let noiseFunc = null;
+let t0 = performance.now();
+let mouseX = 0, mouseY = 0, targetMouseX = 0, targetMouseY = 0;
+
+/* ---------- Multi-octave Noise ---------- */
+function makeNoise(rnd) {
+  const p = new Uint8Array(512);
+  for (let i = 0; i < 256; i++) p[i] = i;
+  for (let i = 255; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    const tmp = p[i]; p[i] = p[j]; p[j] = tmp;
+  }
+  for (let i = 0; i < 256; i++) p[i + 256] = p[i];
+
+  function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
+  function lerp(a, b, t) { return a + t * (b - a); }
+  function grad(hash, x, y) {
+    switch (hash & 3) {
+      case 0: return x + y; case 1: return -x + y;
+      case 2: return x - y; case 3: return -x - y;
+    }
+  }
+  return function (x, y) {
+    const X = Math.floor(x) & 255, Y = Math.floor(y) & 255;
+    x -= Math.floor(x); y -= Math.floor(y);
+    const u = fade(x), v = fade(y);
+    const a = p[X] + Y, b = p[X + 1] + Y;
+    return lerp(
+      lerp(grad(p[a], x, y), grad(p[b], x - 1, y), u),
+      lerp(grad(p[a + 1], x, y - 1), grad(p[b + 1], x - 1, y - 1), u),
+      v
+    ); 
+  };
+}
+
+function fbm(noise, x, y) {
+  let v = 0, a = 0.5;
+  for (let i = 0; i < 6; i++) { // 6 layers of noise for extreme detail
+    v += a * noise(x, y);
+    x *= 2.1; y *= 2.1; a *= 0.5;
+  }
+  return v; 
+}
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function init() {
+  DPR = Math.min(window.devicePixelRatio || 1, 1.5); 
+  W = canvas.clientWidth || window.innerWidth;
+  H = canvas.clientHeight || window.innerHeight;
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  CX = W / 2; CY = H / 2;
+
+  glowCanvas.width = Math.round(W / 4);
+  glowCanvas.height = Math.round(H / 4);
+
+  const base = Math.min(W, H);
+  // EXTREME RESOLUTION: Up to 160 rows on a large screen
+  const rows = base < 640 ? 70 : base < 1000 ? 110 : 160; 
+  charH = (base * 1.05) / rows;
+  charW = charH * 0.52;
+  fontSize = charH * 1.05;
+  R = base * 0.58;
+
+  const rnd = mulberry32(seed);
+  noiseFunc = makeNoise(rnd);
+  
+  bgStars = [];
+  for (let i = 0; i < 1500; i++) {
+    bgStars.push({
+      x: Math.random() * W,
+      y: Math.random() * H,
+      z: Math.random(),
+      ch: Math.random() < 0.1 ? '*' : Math.random() < 0.5 ? '.' : ',',
+      tw: Math.random() * Math.PI * 2,
+    });
+  }
+  supernovas = [];
+}
+
+function drawBgStars(t, rot) {
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `${Math.round(charH * 0.7)}px "Cascadia Mono", Consolas, monospace`;
+  
+  for (let i = 0; i < bgStars.length; i++) {
+    const s = bgStars[i];
+    const px = ((s.x - CX) * Math.cos(rot * 0.02) - (s.y - CY) * Math.sin(rot * 0.02)) + CX;
+    const py = ((s.x - CX) * Math.sin(rot * 0.02) + (s.y - CY) * Math.cos(rot * 0.02)) + CY;
+    
+    // Flicker
+    const a = s.z * 0.6 * (0.5 + 0.5 * Math.sin(t * 2.5 + s.tw));
+    if (a < 0.05) continue;
+    
+    // Dark blue/white background stars
+    ctx.fillStyle = `rgba(180, 210, 255, ${a})`;
+    ctx.fillText(s.ch, px, py);
+  }
+}
+
+function drawGalaxyLive(t, breath, scanY) {
+  ctx.font = `${fontSize.toFixed(1)}px "Cascadia Mono", Consolas, monospace`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+
+  const nx = Math.ceil((R * 1.2) / charW);
+  const ny = Math.ceil((R * 1.2) / charH);
+  const globalRot = t * 0.02;
+  const centerX = CX + mouseX;
+  const centerY = CY + mouseY;
+
+  for (let j = -ny; j <= ny; j++) {
+    const py = j * charH;
+    for (let i = -nx; i <= nx; i++) {
+      const px = i * charW;
+      
+      const ex = px / R;
+      const ey = (py / R) / (CFG.tilt * breath);
+      const dist = Math.sqrt(ex * ex + ey * ey);
+      if (dist > 1.15) continue;
+
+      const baseAngle = Math.atan2(ey, ex) + globalRot;
+      const omega = CFG.rotSpeed / (dist + 0.2); 
+      const angle = baseAngle + t * omega;
+
+      // Spiral arm math
+      const spiralAngle = angle - Math.log(dist + 0.1) * 4.8; 
+      const armPattern = Math.pow(Math.cos(spiralAngle * 2), 4); 
+      
+      // Core glow
+      const coreGlow = Math.exp(-dist * dist * 30); 
+      
+      // Central Bar
+      const barAngle = 0.4;
+      const barX = Math.cos(barAngle)*ex - Math.sin(barAngle)*ey;
+      const barY = (Math.sin(barAngle)*ex + Math.cos(barAngle)*ey) / 0.22; 
+      const barGlow = Math.exp(-(barX*barX + barY*barY) * 25) * 1.8;
+
+      // Noise coordinates (move with rotation)
+      const nX = Math.cos(angle) * dist * 5 + seed;
+      const nY = Math.sin(angle) * dist * 5 - seed;
+      
+      // Texture generation
+      const clouds = fbm(noiseFunc, nX, nY); 
+      const fineDust = fbm(noiseFunc, nX * 4, nY * 4);
+      const starKnots = fbm(noiseFunc, nX * 8, nY * 8);
+
+      let density = coreGlow + barGlow + (armPattern * Math.exp(-dist * 1.8) * 2.0);
+      density *= (0.6 + 0.6 * clouds); 
+
+      // --- THE DUST LANES ---
+      // We create a mask for the dark brown bands in the image
+      let dustMask = Math.max(0, fbm(noiseFunc, nX * 1.2, nY * 1.2));
+      dustMask = Math.pow(dustMask, 1.5) * CFG.maxDust;
+      
+      // Dust blocks the light
+      density -= dustMask * (1 - coreGlow); 
+
+      if (density < 0.05) continue;
+
+      // --- PHOTOREALISTIC COLOR GRADING ---
+      let hue, sat, lum;
+      
+      // 1. The blinding White/Gold Core
+      if (dist < 0.15) {
+          hue = 45 - (dist * 50); 
+          sat = 100 - (dist * 400); // Almost 0% saturation (white) in center
+          lum = 90 + (density * 10); 
+      } 
+      // 2. The Dark Brown/Red Dust Lanes
+      else if (dustMask > 0.3) {
+          hue = 15 + (dustMask * 15); // Reddish-brown
+          sat = 85;
+          lum = 5 + (density * 25); // Very dark
+      }
+      // 3. The Deep Blue Outer Edges
+      else if (dist > 0.7) {
+          hue = 230;
+          sat = 85;
+          lum = 8 + (density * 40);
+      }
+      // 4. The Cyan/Blue Inner Arms
+      else {
+          hue = 190 + (dist * 40); 
+          sat = 90;
+          lum = 15 + (density * 55);
+          
+          // Bright Cyan Star Clusters (The blue knots in the image)
+          if (armPattern > 0.35 && starKnots > 0.4 && clouds > -0.2) {
+              hue = 185;
+              sat = 100;
+              lum = 75 + (starKnots * 25); // Blinding cyan
+          }
+      }
+
+      // Scanline effect
+      const charY = centerY + py;
+      const scanDist = Math.abs(charY - scanY);
+      if (scanDist < 15) lum += (15 - scanDist) * 2.5;
+
+      lum = Math.min(100, Math.max(4, lum));
+
+      let gi = Math.floor((lum / 100) * RAMP.length * 1.1);
+      gi = Math.max(0, Math.min(RAMP.length - 1, gi));
+      let ch = RAMP[gi];
+
+      // Force the absolute brightest characters in the core and star knots
+      if ((dist < 0.1 || lum > 85) && gi < 6) ch = RAMP[gi + 6];
+
+      ctx.fillStyle = `hsl(${hue.toFixed(1)},${sat.toFixed(1)}%,${lum.toFixed(1)}%)`;
+      ctx.fillText(ch, centerX + px, charY);
+    }
+  }
+}
+
+/* ---------- Supernova Explosion System ---------- */
+function updateAndDrawSupernovas(dt) {
+  if (Math.random() < 0.015) {
+    const angle = Math.random() * Math.PI * 2;
+    const dist = 0.2 + Math.random() * 0.7;
+    supernovas.push({
+      x: CX + Math.cos(angle) * dist * R,
+      y: CY + Math.sin(angle) * dist * R * CFG.tilt,
+      radius: 0,
+      maxRadius: 20 + Math.random() * 40,
+      life: 1.0
+    });
+  }
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `bold ${fontSize}px "Cascadia Mono", Consolas, monospace`;
+
+  for (let i = supernovas.length - 1; i >= 0; i--) {
+    const sn = supernovas[i];
+    sn.radius += 50 * dt;
+    sn.life -= 1.2 * dt;
+
+    if (sn.life <= 0) {
+      supernovas.splice(i, 1);
+      continue;
+    }
+
+    const charsInRing = Math.max(4, Math.floor(sn.radius / 1.5));
+    for (let c = 0; c < charsInRing; c++) {
+      const a = (c / charsInRing) * Math.PI * 2;
+      const px = sn.x + Math.cos(a) * sn.radius;
+      const py = sn.y + Math.sin(a) * sn.radius;
+      
+      // Supernova ring color: brilliant white to cyan
+      ctx.fillStyle = `hsla(${190 + Math.random()*20}, 100%, ${90 * sn.life}%, ${sn.life})`;
+      ctx.fillText(Math.random() < 0.3 ? '+' : '.', px, py);
+    }
+  }
+}
+
+function drawHUD(t) {
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.font = '12px "Cascadia Mono", Consolas, monospace';
+  ctx.fillStyle = 'rgba(180, 220, 255, 0.7)';
+  
+  const title = 'DEEP_SPACE // NGC_4414_PHOTOREAL';
+  ctx.fillText(title, 22, 20);
+  
+  if ((t * 2) % 1 < 0.5) {
+    const w = ctx.measureText(title).width;
+    ctx.fillStyle = 'rgba(180, 220, 255, 1)';
+    ctx.fillRect(22 + w + 4, 22, 6, 12);
+  }
+  
+  ctx.fillStyle = 'rgba(180, 220, 255, 0.4)';
+  ctx.fillText(`TELEMETRY: ACTIVE  |  [MOVE MOUSE TO TILT]  |  [CLICK TO RESEED]`, 22, 38);
+}
+
+let lastTime = performance.now();
+
+/* ---------- main loop ------------------------------------------------ */
+function frame(now) {
+  const dt = (now - lastTime) / 1000;
+  lastTime = now;
+  const t = (now - t0) / 1000;
+
+  targetMouseX = (window.mouseX || 0) - CX;
+  targetMouseY = (window.mouseY || 0) - CY;
+  mouseX += (targetMouseX * 0.05 - mouseX) * 0.05;
+  mouseY += (targetMouseY * 0.05 - mouseY) * 0.05;
+
+  const breath = 1 + Math.sin(t * CFG.breathSpeed) * CFG.breathAmount;
+  const scanY = CY + Math.sin(t * 0.6) * (H * 0.9);
+
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, W, H);
+
+  const rot = t * 0.02;
+  drawBgStars(t, rot);
+  
+  ctx.save();
+  ctx.translate(CX + mouseX, CY + mouseY);
+  ctx.scale(breath, breath);
+  ctx.translate(-CX - mouseX, -CY - mouseY);
+  
+  drawGalaxyLive(t, breath, scanY);
+  updateAndDrawSupernovas(dt);
+  
+  ctx.restore();
+
+  drawHUD(t);
+
+  // --- BLOOM / GLOW PASS ---
+  // Create a strong outer glow for the core and arms
+  gctx.clearRect(0, 0, glowCanvas.width, glowCanvas.height);
+  gctx.drawImage(canvas, 0, 0, glowCanvas.width, glowCanvas.height);
+  
+  if ('filter' in gctx) gctx.filter = 'blur(4px)'; 
+  gctx.drawImage(glowCanvas, 0, 0);
+  gctx.filter = 'none';
+
+  // Add the glow back over the original screen
+  ctx.globalCompositeOperation = 'screen';
+  ctx.globalAlpha = 0.6; // Intensity of the glow
+  ctx.drawImage(glowCanvas, 0, 0, W, H); 
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.globalAlpha = 1;
+
+  // Optional: Dark Vignette around the edges to focus the center
+  const vGrad = ctx.createRadialGradient(CX, CY, H * 0.4, CX, CY, H * 0.8);
+  vGrad.addColorStop(0, 'rgba(0,0,0,0)');
+  vGrad.addColorStop(1, 'rgba(0,0,0,0.8)');
+  ctx.fillStyle = vGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  requestAnimationFrame(frame);
+}
+
+/* ---------- events --------------------------------------------------- */
+window.addEventListener('resize', () => {
+  clearTimeout(window.resizeTimer);
+  window.resizeTimer = setTimeout(init, 200);
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  window.mouseX = e.clientX;
+  window.mouseY = e.clientY;
+});
+
+canvas.addEventListener('click', () => {
+  seed = (Math.random() * 1e9) | 0;
+  init();
+});
+
+/* ---------- go -------------------------------------------------------- */
+init();
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
